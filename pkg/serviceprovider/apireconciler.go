@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	controllerutil2 "github.com/openmcp-project/controller-utils/pkg/controller"
 	clustersv1alpha1 "github.com/openmcp-project/openmcp-operator/api/clusters/v1alpha1"
 	apiconst "github.com/openmcp-project/openmcp-operator/api/constants"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -28,9 +34,41 @@ import (
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
 )
 
-// missingConfigRequeueInterval is the retry interval used while the
-// ProviderConfig is absent or in deletion, in modes without a config watch.
-const missingConfigRequeueInterval = 30 * time.Second
+const (
+	// DefaultRequeueInterval is the interval after which objects are requeued if the Reconciler
+	// does not return a RequeueAfter. Resources managed on remote clusters are not watched, so this
+	// periodic reconciliation is what corrects their drift.
+	DefaultRequeueInterval = 30 * time.Minute
+	// RequeueIntervalOverrideEnvVar names the environment variable that overrides the requeue interval,
+	// including an interval set via the builder. The value is a Go duration, e.g. "10m".
+	RequeueIntervalOverrideEnvVar = "REQUEUE_INTERVAL_OVERRIDE"
+	// requeueJitterFactor adds up to 20% to the requeue interval to spread reconciliations.
+	requeueJitterFactor = 0.2
+	// missingConfigRequeueInterval is the retry interval used while the
+	// ProviderConfig is absent or in deletion, in modes without a config watch.
+	missingConfigRequeueInterval = 30 * time.Second
+)
+
+var (
+	timeToCreate = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "opencontrolplane",
+		Subsystem: "runtime",
+		Name:      "resource_create_seconds",
+		Help:      "time to create a resource to ready in seconds",
+		Buckets:   prometheus.ExponentialBuckets(1, 2, 10),
+	})
+	timeToUpdate = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "opencontrolplane",
+		Subsystem: "runtime",
+		Name:      "resource_update_seconds",
+		Help:      "time to update a resource to ready in seconds",
+		Buckets:   prometheus.ExponentialBuckets(1, 2, 10),
+	})
+)
+
+func init() {
+	metrics.Registry.MustRegister(timeToCreate, timeToUpdate)
+}
 
 // missingConfigRequeue returns the timed retry for a missing ProviderConfig:
 // zero in the classic mode (its config watch triggers the retry), a fixed
@@ -71,6 +109,8 @@ type APIReconciler[T API, C Config] struct {
 	providerName string
 	// emptyConfig creates an empty object of the config type
 	emptyConfig func() C
+	// requeueInterval is the interval after which objects are requeued if the Reconciler does not return a RequeueAfter.
+	requeueInterval time.Duration
 }
 
 // APIReconcilerBuilder enables building valid APIReconcilers.
@@ -81,7 +121,9 @@ type APIReconcilerBuilder[T API, C Config] struct {
 // NewAPIReconcilerBuilder creates a builder.
 func NewAPIReconcilerBuilder[T API, C Config]() *APIReconcilerBuilder[T, C] {
 	return &APIReconcilerBuilder[T, C]{
-		apiReconciler: APIReconciler[T, C]{},
+		apiReconciler: APIReconciler[T, C]{
+			requeueInterval: DefaultRequeueInterval,
+		},
 	}
 }
 
@@ -102,6 +144,15 @@ func (b *APIReconcilerBuilder[T, C]) validateCommon() {
 	if b.apiReconciler.reconciler == nil {
 		panic("reconciler is required")
 	}
+	if b.apiReconciler.requeueInterval <= 0 {
+		panic("requeue interval must be positive")
+	}
+	// the environment overrides the requeue interval set by the builder, if any. This is useful for testing and debugging.
+	requeueInterval, err := requeueIntervalFromEnv(b.apiReconciler.requeueInterval)
+	if err != nil {
+		panic(err.Error())
+	}
+	b.apiReconciler.requeueInterval = requeueInterval
 }
 
 // MustBuild validates every required field has been set and returns the APIReconciler.
@@ -183,6 +234,30 @@ func (b *APIReconcilerBuilder[T, C]) AdditionalDataGenerators(generators ...func
 	return b
 }
 
+// RequeueInterval overrides the DefaultRequeueInterval after which objects are requeued
+// if the Reconciler does not return a RequeueAfter.
+func (b *APIReconcilerBuilder[T, C]) RequeueInterval(interval time.Duration) *APIReconcilerBuilder[T, C] {
+	b.apiReconciler.requeueInterval = interval
+	return b
+}
+
+// requeueIntervalFromEnv returns the requeue interval set via RequeueIntervalOverrideEnvVar,
+// or the given interval if the variable is unset or empty.
+func requeueIntervalFromEnv(interval time.Duration) (time.Duration, error) {
+	value, ok := os.LookupEnv(RequeueIntervalOverrideEnvVar)
+	if !ok || value == "" {
+		return interval, nil
+	}
+	override, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", RequeueIntervalOverrideEnvVar, value, err)
+	}
+	if override <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be positive", RequeueIntervalOverrideEnvVar, value)
+	}
+	return override, nil
+}
+
 // tenant carries the per-request onboarding-side identity: the client to reach
 // the cluster (or kcp workspace) holding the reconciled object, and the request
 // key under which cluster access objects are named on the platform cluster.
@@ -227,7 +302,7 @@ func (r *APIReconciler[T, C]) reconcileTenant(ctx context.Context, t tenant, key
 	oldObj := obj.DeepCopyObject().(T)
 	// always try to update the obj status
 	defer func() {
-		if err := r.updateStatus(ctx, t, obj, oldObj); err != nil {
+		if err := r.updateStatusAndObserveForTenant(ctx, t, obj, oldObj); err != nil {
 			l.Error(err, "status update failed")
 			reconcileErr = errors.Join(reconcileErr, err)
 		}
@@ -268,10 +343,33 @@ func (r *APIReconciler[T, C]) reconcileTenant(ctx context.Context, t tenant, key
 	if res.RequeueAfter > 0 {
 		return res, nil
 	}
-	// fallback to poll interval to prevent 'managed service' drift
+	// fallback to the requeue interval to prevent 'managed service' drift
 	return ctrl.Result{
-		RequeueAfter: providerConfigCopy.PollInterval(),
+		RequeueAfter: wait.Jitter(r.requeueInterval, requeueJitterFactor),
 	}, nil
+}
+
+func (r *APIReconciler[T, C]) calcObservations(obj T, old []metav1.Condition) (create, update time.Duration) {
+	wasReady := meta.IsStatusConditionTrue(old, ServiceProviderConditionReady)
+	isReady := meta.IsStatusConditionTrue(*obj.GetConditions(), ServiceProviderConditionReady)
+	if !wasReady && isReady && obj.GetGeneration() == 1 {
+		create = time.Since(obj.GetCreationTimestamp().Time)
+	} else if !wasReady && isReady {
+		updating := meta.FindStatusCondition(*obj.GetConditions(), serviceProviderConditionUpdating)
+		if updating != nil {
+			update = time.Since(updating.LastTransitionTime.Time)
+		}
+	}
+	return
+}
+
+func (r *APIReconciler[T, C]) observe(create, update time.Duration) {
+	if create != 0 {
+		timeToCreate.Observe(create.Seconds())
+	}
+	if update != 0 {
+		timeToUpdate.Observe(update.Seconds())
+	}
 }
 
 func (r *APIReconciler[T, C]) handleOperationAnnotation(ctx context.Context, t tenant, obj T) (bool, error) {
@@ -297,11 +395,30 @@ func (r *APIReconciler[T, C]) handleOperationAnnotation(ctx context.Context, t t
 	return false, nil
 }
 
-func (r *APIReconciler[T, PC]) updateStatus(ctx context.Context, t tenant, newObj T, oldObj T) error {
+func (r *APIReconciler[T, PC]) updateStatusAndObserve(ctx context.Context, newObj T, oldObj T) error {
+	return r.updateStatusAndObserveForTenant(ctx, tenant{cli: r.onboardingCluster.Client()}, newObj, oldObj)
+}
+
+func (r *APIReconciler[T, PC]) updateStatusAndObserveForTenant(ctx context.Context, t tenant, newObj T, oldObj T) error {
+	// calc observation to separate observation from status update (to prevent double counting on status update error, we prefer missed observations)
+	create, update := r.calcObservations(newObj, *oldObj.GetConditions())
+	// add updating condition if generation changed
+	oldReadyCondition := meta.FindStatusCondition(*oldObj.GetConditions(), ServiceProviderConditionReady)
+	if oldReadyCondition != nil && newObj.GetGeneration() != oldReadyCondition.ObservedGeneration {
+		// updating condition is used to measure update times from update start to ready
+		statusUpdating(newObj)
+	}
+	// drop updating condition on finished updates and prevent stale update conditions on resources that are ready
+	if update != 0 || meta.IsStatusConditionTrue(*newObj.GetConditions(), ServiceProviderConditionReady) {
+		meta.RemoveStatusCondition(newObj.GetConditions(), serviceProviderConditionUpdating)
+	}
 	if equality.Semantic.DeepEqual(oldObj.GetStatus(), newObj.GetStatus()) {
 		return nil
 	}
 	err := t.cli.Status().Patch(ctx, newObj, client.MergeFrom(oldObj))
+	if err == nil {
+		r.observe(create, update)
+	}
 	// can't update status if object doesn't exist
 	return client.IgnoreNotFound(err)
 }
@@ -382,7 +499,7 @@ func (r *APIReconciler[T, C]) waitingForClusterContextMessage(req ctrl.Request) 
 	if r.withWorkloadCluster {
 		wlMsg = " and workload cluster"
 	}
-	return fmt.Sprintf("Waiting for ControlPlane (%s/%s)%s to become accessible", req.Namespace, req.Name, wlMsg)
+	return fmt.Sprintf("Waiting for V2 ControlPlane (%s/%s)%s to become accessible", req.Namespace, req.Name, wlMsg)
 }
 
 // areAccessRequestsInDeletion determines if the access requests for a reconcile request are in deletion.

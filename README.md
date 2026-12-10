@@ -13,6 +13,17 @@ This project uses [task](https://taskfile.dev/) for code generation, validation,
 
 The test task configures [envtest](https://sigs.k8s.io/controller-runtime/tools/setup-envtest) automatically.
 
+## Metrics
+
+The following metrics are exported by `opencontrolplane-runtime`:
+
+| Name                                             | Type      | Description                                                                        |
+| ------------------------------------------------ | --------- | ---------------------------------------------------------------------------------- |
+| opencontrolplane_runtime_resource_create_seconds | Histogram | Time to create a resource to ready in seconds (based on object creation timestamp) |
+| opencontrolplane_runtime_resource_update_seconds | Histogram | Time to update a resource to ready in seconds (based on object generation changes) |
+
+Note that both metrics reflect transition times from an end-user perspective. That means both measurements include create/update delays caused by misconfiguration, invalid user requests, provider downtimes or slow status refresh.
+
 ## Multicluster service providers
 
 Use `MustBuildMulticluster` and `SetupWithMulticlusterManager` to reconcile service
