@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/openmcp-project/controller-utils/pkg/clusters"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -99,17 +101,23 @@ func TestReplicateImagePullSecrets(t *testing.T) {
 
 func TestPostRenderPatches(t *testing.T) {
 	patches, err := PostRenderPatches(DeploymentPatchOptions{
-		CredentialSecret: "sp-kro-mcp-access",
-		CredentialHash:   "deadbeef",
-		ContainerName:    "kro",
+		CredentialSecret:        "sp-kro-mcp-access",
+		CredentialHash:          "deadbeef",
+		ContainerName:           "kro",
+		DeploymentName:          "kro",
+		DeploymentLabelSelector: "app.kubernetes.io/name=kro",
 	})
 	require.NoError(t, err)
-	require.Len(t, patches, 5)
-	assert.Equal(t, []string{"ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding", "Deployment"},
-		[]string{patches[0].TargetKind, patches[1].TargetKind, patches[2].TargetKind, patches[3].TargetKind, patches[4].TargetKind})
+	require.Len(t, patches, 6)
+	assert.Equal(t, []string{"CustomResourceDefinition", "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding", "Deployment"},
+		[]string{patches[0].TargetKind, patches[1].TargetKind, patches[2].TargetKind, patches[3].TargetKind, patches[4].TargetKind, patches[5].TargetKind})
+	assert.Contains(t, patches[0].Patch, "apiextensions.k8s.io/v1")
+	assert.Contains(t, patches[0].Patch, "$patch: delete")
+	assert.Equal(t, "kro", patches[5].TargetName)
+	assert.Equal(t, "app.kubernetes.io/name=kro", patches[5].TargetLabelSelector)
 
 	var dep map[string]any
-	require.NoError(t, json.Unmarshal([]byte(patches[4].Patch), &dep))
+	require.NoError(t, json.Unmarshal([]byte(patches[5].Patch), &dep))
 	spec := dep["spec"].(map[string]any)["template"].(map[string]any)
 	ann := spec["metadata"].(map[string]any)["annotations"].(map[string]any)
 	assert.Equal(t, "deadbeef", ann[CredentialHashAnnotation])
@@ -122,4 +130,18 @@ func TestPostRenderPatches(t *testing.T) {
 	assert.Error(t, err)
 	_, err = PostRenderPatches(DeploymentPatchOptions{CredentialSecret: "s"})
 	assert.Error(t, err)
+}
+
+func TestNewOnboardingManagersValidation(t *testing.T) {
+	_, _, err := NewOnboardingManagers(nil, nil, "ns", "", manager.Options{}, testScheme(t))
+	assert.ErrorContains(t, err, "onboarding cluster")
+
+	_, _, err = NewOnboardingManagers(nil, clusters.New("onboarding"), "ns", "", manager.Options{}, testScheme(t))
+	assert.ErrorContains(t, err, "onboarding cluster")
+
+	_, _, err = NewOnboardingManagers(nil, nil, "ns", "openmcp.cloud/onboarding-kubeconfig", manager.Options{}, testScheme(t))
+	assert.ErrorContains(t, err, "platform cluster")
+
+	_, _, err = NewOnboardingManagers(clusters.New("platform"), nil, "ns", "openmcp.cloud/onboarding-kubeconfig", manager.Options{}, testScheme(t))
+	assert.ErrorContains(t, err, "platform cluster")
 }

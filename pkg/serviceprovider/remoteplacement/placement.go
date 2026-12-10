@@ -157,12 +157,14 @@ func ReplicateImagePullSecrets(ctx context.Context, platformClient client.Client
 	return nil
 }
 
-// PatchSpec describes a Kustomize patch targeting a Kubernetes Kind.
+// PatchSpec describes a Kustomize patch targeting a Kubernetes resource selector.
 // Callers using Flux HelmRelease map each PatchSpec directly into a kustomize.Patch
 // without pulling Flux types into opencontrolplane-runtime.
 type PatchSpec struct {
-	TargetKind string
-	Patch      string
+	TargetKind          string
+	TargetName          string
+	TargetLabelSelector string
+	Patch               string
 }
 
 // DeploymentPatchOptions configures chart-agnostic Kustomize post-render patches
@@ -174,12 +176,18 @@ type DeploymentPatchOptions struct {
 	CredentialHash string
 	// ContainerName is the controller container name inside the chart's Deployment.
 	ContainerName string
+	// DeploymentName optionally restricts the Deployment patch to a specific Deployment name.
+	DeploymentName string
+	// DeploymentLabelSelector optionally restricts the Deployment patch via a Kubernetes label selector.
+	DeploymentLabelSelector string
 }
 
 // PostRenderPatches returns chart-agnostic Kustomize patches that:
-//  1. Remove chart-rendered ClusterRole, ClusterRoleBinding, Role, and RoleBinding resources
+//  1. Remove chart-rendered CustomResourceDefinition manifests so templated CRDs cannot
+//     be installed onto or conflict on the shared platform cluster.
+//  2. Remove chart-rendered ClusterRole, ClusterRoleBinding, Role, and RoleBinding resources
 //     so per-tenant controllers hold zero platform RBAC.
-//  2. Strategic-merge patch rendered Deployments to disable ServiceAccount token automount,
+//  3. Strategic-merge patch matching Deployments to disable ServiceAccount token automount,
 //     annotate pods with the MCP credential hash, mount the MCP kubeconfig Secret read-only,
 //     and set KUBECONFIG on the controller container.
 func PostRenderPatches(opts DeploymentPatchOptions) ([]PatchSpec, error) {
@@ -249,24 +257,27 @@ func PostRenderPatches(opts DeploymentPatchOptions) ([]PatchSpec, error) {
 	}
 
 	return []PatchSpec{
-		rbacDeletePatch("ClusterRole"),
-		rbacDeletePatch("ClusterRoleBinding"),
-		rbacDeletePatch("Role"),
-		rbacDeletePatch("RoleBinding"),
+		deletePatch("apiextensions.k8s.io/v1", "CustomResourceDefinition"),
+		deletePatch("rbac.authorization.k8s.io/v1", "ClusterRole"),
+		deletePatch("rbac.authorization.k8s.io/v1", "ClusterRoleBinding"),
+		deletePatch("rbac.authorization.k8s.io/v1", "Role"),
+		deletePatch("rbac.authorization.k8s.io/v1", "RoleBinding"),
 		{
-			TargetKind: "Deployment",
-			Patch:      string(deploymentPatchJSON),
+			TargetKind:          "Deployment",
+			TargetName:          opts.DeploymentName,
+			TargetLabelSelector: opts.DeploymentLabelSelector,
+			Patch:               string(deploymentPatchJSON),
 		},
 	}, nil
 }
 
-func rbacDeletePatch(kind string) PatchSpec {
+func deletePatch(apiVersion, kind string) PatchSpec {
 	return PatchSpec{
 		TargetKind: kind,
 		Patch: fmt.Sprintf(`$patch: delete
-apiVersion: rbac.authorization.k8s.io/v1
+apiVersion: %s
 kind: %s
 metadata:
-  name: all`, kind),
+  name: all`, apiVersion, kind),
 	}
 }
